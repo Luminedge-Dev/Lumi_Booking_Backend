@@ -33,7 +33,25 @@
  *   - Exact count, explicit inclusion projection, deterministic `_id: -1`
  *     order, server-side timeouts.
  *
- * Statistics belong to P1-D and are intentionally absent here.
+ * GET /api/v1/admin/students/stats  (P1-D)
+ *
+ * Population-wide registration statistics for the two dashboard KPIs that the
+ * dashboard currently derives from a truncated client-side list.
+ *
+ * Definitions are frozen by DEC-008 and are NOT renamed here (LUM-I03, Phase 6):
+ *   - `totalStudents` is the exact `{ role: "user" }` count;
+ *   - the daily/monthly figures count student REGISTRATIONS by effective
+ *     registration date, despite "Booking Requests" in the UI label.
+ *
+ * The effective registration date reproduces the dashboard's own
+ * `getCreatedDate()` rule: a truthy, parseable `createdAt` wins, otherwise the
+ * identifier's embedded timestamp is used. That rule is evaluated in JavaScript
+ * rather than as an aggregation because no aggregation operator can reproduce
+ * JavaScript `Date` parsing or the `parseInt(hex.slice(0, 8), 16)` identifier
+ * fallback without `$function`, which this project forbids. The cursor is
+ * projected to two fields, streamed in bounded batches and bounded by
+ * maxTimeMS: it never materialises the collection in memory and never returns a
+ * student document. Full aggregation/index work belongs to Phase 3 (LUM-I09).
  */
 
 const { Router } = require("express");
@@ -71,6 +89,18 @@ const STUDENT_PROJECTION = Object.freeze({
 const COUNT_TIMEOUT_MS = 3000;
 const LIST_TIMEOUT_MS = 4000;
 
+// P1-D. A statistics request streams the fixed population once; the bound is
+// wall-clock on the server side, never a cap on how many students exist.
+const STATISTICS_TIMEOUT_MS = 4000;
+const STATISTICS_BATCH_SIZE = 1000;
+
+// Asia/Dhaka is a fixed UTC+06:00 offset (Bangladesh has observed no DST since
+// 2009). The offset is a literal so the result never depends on the host's
+// timezone setting, matching routes/stats.routes.js which already uses +06:00.
+const DHAKA_TIME_ZONE = "Asia/Dhaka";
+const DHAKA_OFFSET_TEXT = "+06:00";
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+
 // Search over student personal data. Long inputs are rejected, not truncated:
 // silently shortening a search would return a different result set than the
 // caller asked for.
@@ -79,6 +109,13 @@ const MAX_SEARCH_LENGTH = 100;
 // Query parameters this slice understands. Everything else is rejected by
 // name, so a future parameter cannot be sent early and silently ignored.
 const SUPPORTED_PARAMS = new Set(["page", "pageSize", "search", "status", "accountState"]);
+
+// The statistics endpoint deliberately accepts only its own two selectors.
+// Pagination, search and list filters are meaningless there and are rejected.
+const SUPPORTED_STATS_PARAMS = new Set(["date", "month"]);
+
+const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH_KEY_PATTERN = /^\d{4}-\d{2}$/;
 
 // Status values the Admin table can select (tableAdmin.tsx:514-516). "blocked"
 // is NOT a status selection: blocked/unblocked is the accountState filter.
@@ -191,7 +228,7 @@ function parseAccountState(raw) {
   return raw;
 }
 
-function validateQueryKeys(query) {
+function validateQueryKeys(query, supported = SUPPORTED_PARAMS) {
   for (const key of Object.keys(query)) {
     if (key === "role") {
       // The population is a server decision; a client-supplied role could only
@@ -201,7 +238,7 @@ function validateQueryKeys(query) {
         "role is not accepted: the student population is fixed by the server."
       );
     }
-    if (!SUPPORTED_PARAMS.has(key)) {
+    if (!supported.has(key)) {
       throw new QueryValidationError(
         "UNSUPPORTED_QUERY_PARAMETER",
         `Unsupported query parameter: ${key}.`
@@ -215,17 +252,285 @@ function escapeRegex(value) {
   return value.replace(REGEX_METACHARACTERS, "\\$&");
 }
 
+// ---------------------------------------------------------------------------
+// P1-D statistics helpers
+// ---------------------------------------------------------------------------
+
+const DHAKA_DAY_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: DHAKA_TIME_ZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+function pad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+function pad4(value) {
+  return String(value).padStart(4, "0");
+}
+
+/**
+ * Build a UTC instant from calendar parts WITHOUT Date.UTC's year quirk
+ * (`Date.UTC(50, ...)` means 1950). `setUTCFullYear` keeps years 0-99 literal
+ * and normalises overflow, so day 32 rolls into the next month.
+ */
+function utcFromParts(year, month, day) {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(0, 0, 0, 0);
+  return date;
+}
+
+function isLeapYear(year) {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function daysInMonth(year, month) {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+}
+
+function addCalendarDays(dayKey, days) {
+  const [year, month, day] = dayKey.split("-").map(Number);
+  const moved = utcFromParts(year, month, day + days);
+  return `${pad4(moved.getUTCFullYear())}-${pad2(moved.getUTCMonth() + 1)}-${pad2(
+    moved.getUTCDate()
+  )}`;
+}
+
+function addCalendarMonths(monthKey, months) {
+  const [year, month] = monthKey.split("-").map(Number);
+  const total = year * 12 + (month - 1) + months;
+  return `${pad4(Math.floor(total / 12))}-${pad2((total % 12) + 1)}`;
+}
+
+/** The Dhaka wall-clock day key ("YYYY-MM-DD") of an instant. */
+function dhakaDayKey(instant) {
+  return DHAKA_DAY_FORMATTER.format(instant);
+}
+
+/** The Dhaka wall-clock month key ("YYYY-MM") of an instant. */
+function dhakaMonthKey(instant) {
+  return dhakaDayKey(instant).slice(0, 7);
+}
+
+/** Inclusive start of a Dhaka calendar day, as an absolute instant. */
+function dhakaDayStart(dayKey) {
+  const [year, month, day] = dayKey.split("-").map(Number);
+  return new Date(utcFromParts(year, month, day).getTime() - DHAKA_OFFSET_MS);
+}
+
+/** Inclusive start of a Dhaka calendar month, as an absolute instant. */
+function dhakaMonthStart(monthKey) {
+  return dhakaDayStart(`${monthKey}-01`);
+}
+
+/**
+ * One reference instant per request. The default day and the default month are
+ * both derived from it, so a request that straddles midnight in Dhaka cannot
+ * report a day from one date and a month from another.
+ */
+function resolveReferenceInstant(clock) {
+  const candidate = clock();
+  if (candidate instanceof Date && !Number.isNaN(candidate.getTime())) return candidate;
+  return new Date();
+}
+
+function parseStatisticsDay(raw) {
+  if (raw === undefined) return null;
+  rejectDuplicatesAndComplexValues(raw, "date");
+  if (raw.trim() === "") {
+    throw new QueryValidationError("INVALID_DATE", "date must not be empty.");
+  }
+  if (!DATE_KEY_PATTERN.test(raw)) {
+    throw new QueryValidationError("INVALID_DATE", "date must use the YYYY-MM-DD format.");
+  }
+  const [year, month, day] = raw.split("-").map(Number);
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) {
+    throw new QueryValidationError("INVALID_DATE", "date must be a real calendar date.");
+  }
+  return raw;
+}
+
+function parseStatisticsMonth(raw) {
+  if (raw === undefined) return null;
+  rejectDuplicatesAndComplexValues(raw, "month");
+  if (raw.trim() === "") {
+    throw new QueryValidationError("INVALID_MONTH", "month must not be empty.");
+  }
+  if (!MONTH_KEY_PATTERN.test(raw)) {
+    throw new QueryValidationError("INVALID_MONTH", "month must use the YYYY-MM format.");
+  }
+  const [, month] = raw.split("-").map(Number);
+  if (month < 1 || month > 12) {
+    throw new QueryValidationError("INVALID_MONTH", "month must be a real calendar month.");
+  }
+  return raw;
+}
+
+// A date-only string ("YYYY-MM-DD") or a datetime with an explicit zone is
+// parsed by `Date` exactly as the browser parses it, independent of host
+// timezone. A datetime with NO zone is interpreted as Asia/Dhaka wall-clock
+// time, which matches a dashboard browser running in Dhaka; that is a
+// documented compatibility assumption, not a browser-independent claim.
+const DATE_ONLY_STRING = /^\d{4}-\d{2}-\d{2}$/;
+const ZONED_ISO_STRING = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/i;
+const NAIVE_ISO_STRING = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/;
+
+function validInstant(date) {
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/**
+ * Parse a stored `createdAt` value the way the dashboard's `new Date(v)` would,
+ * using the value's server-side BSON form. Returns null when the value cannot
+ * produce a usable instant; the caller then applies the identifier fallback.
+ *
+ * Supported exactly: BSON Date, ISO strings with an explicit zone, ISO
+ * date-only strings, ISO date-times with no zone (as Dhaka wall-clock), finite
+ * numbers as epoch milliseconds, and booleans. Not supported (null -> fallback,
+ * so the endpoint stays deterministic): non-ISO date strings, Decimal128,
+ * ObjectId-valued `createdAt`, arrays and objects.
+ */
+function parseRegistrationDate(raw) {
+  if (typeof raw === "string") {
+    if (DATE_ONLY_STRING.test(raw) || ZONED_ISO_STRING.test(raw)) {
+      return validInstant(new Date(raw));
+    }
+    if (NAIVE_ISO_STRING.test(raw)) {
+      return validInstant(new Date(`${raw.trim().replace(" ", "T")}${DHAKA_OFFSET_TEXT}`));
+    }
+    return null;
+  }
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? validInstant(new Date(raw)) : null;
+  }
+  if (raw instanceof Date) {
+    return validInstant(new Date(raw.getTime()));
+  }
+  if (typeof raw === "boolean") {
+    // `new Date(true)` is 1 ms after the epoch; `false` is falsy and never
+    // reaches here because the caller mirrors the dashboard's `if (v)` first.
+    return validInstant(new Date(Number(raw)));
+  }
+  return null;
+}
+
+/**
+ * The dashboard's identifier fallback: the first eight hex characters of the
+ * id string are its creation time in seconds. `parseInt` is used verbatim so a
+ * partially-hex id behaves exactly as it does in the browser.
+ */
+function identifierInstant(id) {
+  if (id == null) return null;
+  const hex = String(id);
+  if (hex.length < 8) return null;
+  const seconds = parseInt(hex.slice(0, 8), 16);
+  if (Number.isNaN(seconds)) return null;
+  return validInstant(new Date(seconds * 1000));
+}
+
+/**
+ * Effective registration instant, exactly as the dashboard computes it:
+ * `createdAt` when truthy and parseable, otherwise the identifier timestamp,
+ * otherwise no date at all. A record with no usable date still counts towards
+ * `totalStudents`; it only drops out of the daily/monthly buckets.
+ */
+function effectiveRegistrationDate(doc) {
+  if (!doc) return null;
+  const raw = doc.createdAt;
+  if (raw) {
+    const parsed = parseRegistrationDate(raw);
+    if (parsed) return parsed;
+  }
+  return identifierInstant(doc._id);
+}
+
+/**
+ * One streamed pass over the fixed population. Counting `totalStudents` here
+ * (rather than with a separate countDocuments) keeps the three figures from a
+ * single read, and there is no cap: the population may be any size. The
+ * maxTimeMS bound fails the request rather than returning partial figures.
+ */
+async function computeRegistrationStatistics(usersCollection, windows) {
+  let cursor = null;
+  let totalStudents = 0;
+  let dayCount = 0;
+  let monthCount = 0;
+
+  try {
+    cursor = usersCollection
+      .find(STUDENT_POPULATION, { projection: { _id: 1, createdAt: 1 } })
+      .batchSize(STATISTICS_BATCH_SIZE)
+      .maxTimeMS(STATISTICS_TIMEOUT_MS);
+
+    for await (const doc of cursor) {
+      totalStudents += 1;
+      const at = effectiveRegistrationDate(doc);
+      if (!at) continue;
+      const ms = at.getTime();
+      if (ms >= windows.dayStartMs && ms < windows.dayEndMs) dayCount += 1;
+      if (ms >= windows.monthStartMs && ms < windows.monthEndMs) monthCount += 1;
+    }
+  } finally {
+    // Release the server-side cursor even when iteration throws mid-stream.
+    if (cursor && typeof cursor.close === "function") {
+      await cursor.close().catch(() => {});
+    }
+  }
+
+  return { totalStudents, dayCount, monthCount };
+}
+
+/**
+ * JavaScript-truthiness test for a field, used both by the Admin table's
+ * `Boolean(isDeleted)` reproduction and by the contact-number string coercion
+ * `String(value || "")`. Falsy: false, "", 0 / -0, NaN, null, missing.
+ * Decimal128 is excluded from the numeric-zero test because it reaches the
+ * browser as an object (`{ "$numberDecimal": "0" }`), which is truthy.
+ */
+function jsFalsyExpression(valueExpression) {
+  const isDecimal = { $eq: [{ $type: valueExpression }, "decimal"] };
+  const numericZeroOrNaN = {
+    $and: [
+      { $not: [isDecimal] },
+      { $or: [{ $eq: [valueExpression, 0] }, { $eq: [valueExpression, NaN] }] },
+    ],
+  };
+  return {
+    $or: [
+      { $eq: [valueExpression, false] },
+      { $eq: [valueExpression, ""] },
+      numericZeroOrNaN,
+    ],
+  };
+}
+
 /**
  * Literal substring search across the four fields the Admin table searches
  * client-side (tableAdmin.tsx:209-222). Passport number is not included.
  *
- * `contactNo` is stored as either a number or a string depending on how it was
- * captured, so it is stringified in the database with explicit onError/onNull
- * handling. `$toString` is deliberately not used: it aborts the whole query on
- * an array or object, and historical records are not type-constrained.
+ * `contactNo` is stringified the way the Admin table does it:
+ * `String(contactNo || "")`. Falsy values (0, -0, false, "", null, missing,
+ * NaN) therefore become the empty string and are never matched by a search for
+ * "0", "false" or "nan". Without that guard `$convert` would render them as
+ * "0" / "false" / "NaN" and the server would return rows the table never
+ * shows for the same search (P1-C corrective follow-up).
+ *
+ * `$toString` is deliberately not used for the non-falsy branch: it aborts the
+ * whole query on an array or object, and historical records are not
+ * type-constrained. Remaining divergence from JavaScript string conversion, for
+ * representations the dashboard itself cannot display meaningfully: an empty
+ * array becomes "" (JavaScript: ""), a non-empty array or a plain object
+ * becomes "" (JavaScript: "a,b" / "[object Object]"), and Decimal128 becomes
+ * its numeric text (JavaScript sees an object). Those are documented as
+ * unsupported rather than silently approximated.
  */
 function buildSearchClause(search) {
   const pattern = escapeRegex(search);
+  const contactValue = { $ifNull: ["$contactNo", null] };
   return {
     $or: [
       { name: { $regex: pattern, $options: "i" } },
@@ -235,12 +540,18 @@ function buildSearchClause(search) {
         $expr: {
           $regexMatch: {
             input: {
-              $convert: {
-                input: "$contactNo",
-                to: "string",
-                onError: "",
-                onNull: "",
-              },
+              $cond: [
+                jsFalsyExpression(contactValue),
+                "",
+                {
+                  $convert: {
+                    input: "$contactNo",
+                    to: "string",
+                    onError: "",
+                    onNull: "",
+                  },
+                },
+              ],
             },
             regex: pattern,
             options: "i",
@@ -267,22 +578,7 @@ function buildSearchClause(search) {
  * invert the Admin table's behaviour for an empty-string value.
  */
 function accountStateExpression(accountState) {
-  const value = { $ifNull: ["$isDeleted", false] };
-  const isDecimal = { $eq: [{ $type: value }, "decimal"] };
-  const numericZeroOrNaN = {
-    $and: [
-      { $not: [isDecimal] },
-      { $or: [{ $eq: [value, 0] }, { $eq: [value, NaN] }] },
-    ],
-  };
-  const isFalsy = {
-    $or: [
-      { $eq: [value, false] },
-      { $eq: [value, ""] },
-      numericZeroOrNaN,
-    ],
-  };
-
+  const isFalsy = jsFalsyExpression({ $ifNull: ["$isDeleted", false] });
   return accountState === "blocked" ? { $not: [isFalsy] } : isFalsy;
 }
 
@@ -302,11 +598,67 @@ function buildFilter({ search, status, accountState }) {
   return { filter: { $and: clauses }, filtered: true };
 }
 
-module.exports = ({ usersCollection }) => {
+module.exports = ({ usersCollection, now }) => {
   // P1-C correction: the Router belongs to THIS factory call. A module-level
   // Router accumulated a handler every time the app was built in the same
   // process, and the first registration silently answered for every later app.
   const router = Router();
+
+  // Optional clock injection. Production passes nothing (app.js), so this is
+  // the real clock; tests pin it to make the default day/month deterministic.
+  const clock = typeof now === "function" ? now : () => new Date();
+
+  // Registered before the list route purely for readability: the paths are
+  // distinct, so neither can shadow the other.
+  router.get("/admin/students/stats", verifyAdmin, async (req, res) => {
+    try {
+      validateQueryKeys(req.query, SUPPORTED_STATS_PARAMS);
+
+      // ONE reference instant for the whole request (see resolveReferenceInstant).
+      const reference = resolveReferenceInstant(clock);
+      const requestedDay = parseStatisticsDay(req.query.date);
+      const requestedMonth = parseStatisticsMonth(req.query.month);
+      const dayKey = requestedDay ?? dhakaDayKey(reference);
+      const monthKey = requestedMonth ?? dhakaMonthKey(reference);
+
+      // Half-open windows: [start, nextStart). Dhaka has a fixed +06:00 offset,
+      // so neither boundary depends on the host machine's timezone.
+      const windows = {
+        dayStartMs: dhakaDayStart(dayKey).getTime(),
+        dayEndMs: dhakaDayStart(addCalendarDays(dayKey, 1)).getTime(),
+        monthStartMs: dhakaMonthStart(monthKey).getTime(),
+        monthEndMs: dhakaMonthStart(addCalendarMonths(monthKey, 1)).getTime(),
+      };
+
+      const { totalStudents, dayCount, monthCount } =
+        await computeRegistrationStatistics(usersCollection, windows);
+
+      // Counts only: no student record, identifier or contact detail is ever
+      // part of this payload.
+      res.set("Cache-Control", "private, no-store");
+      res.set("Pragma", "no-cache");
+
+      return res.json({
+        totalStudents,
+        day: { date: dayKey, count: dayCount, timeZone: DHAKA_TIME_ZONE },
+        month: { month: monthKey, count: monthCount, timeZone: DHAKA_TIME_ZONE },
+        generatedAt: reference.toISOString(),
+      });
+    } catch (err) {
+      if (err instanceof QueryValidationError) {
+        return res.status(400).json({ message: err.message, code: err.code });
+      }
+
+      // Mongo execution timeout (code 50). Partial statistics are never
+      // returned as if they were complete.
+      if (err?.code === 50) {
+        return res.status(504).json({ message: "Query timed out.", code: "QUERY_TIMEOUT" });
+      }
+
+      console.error("Admin student statistics failed:", err?.name || "Error", err?.code ?? "");
+      return res.status(500).json({ message: "Internal server error", code: "INTERNAL_ERROR" });
+    }
+  });
 
   router.get("/admin/students", verifyAdmin, async (req, res) => {
     try {

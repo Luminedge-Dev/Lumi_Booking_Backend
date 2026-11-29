@@ -407,6 +407,9 @@ function buildSearchFixtures() {
   });
 }
 
+/** Marker for "this field is deliberately absent", not null. */
+const OMIT = Symbol("omit");
+
 /** Insert docs in bounded batches so 10k+ fixtures stay fast. */
 async function insertInBatches(collection, docs, batchSize = 1000) {
   for (let i = 0; i < docs.length; i += batchSize) {
@@ -414,15 +417,314 @@ async function insertInBatches(collection, docs, batchSize = 1000) {
   }
 }
 
+function secondsOfIso(iso) {
+  return Math.floor(Date.parse(iso) / 1000);
+}
+
+/** A 24-character ObjectId hex string whose first 4 bytes are `iso`'s seconds. */
+function objectIdHexAt(iso, counter = 0) {
+  return secondsOfIso(iso).toString(16).padStart(8, "0") + counter.toString(16).padStart(16, "0");
+}
+
+function objectIdAt(iso, counter = 0) {
+  return new ObjectId(objectIdHexAt(iso, counter));
+}
+
+/**
+ * Contact-number representations the Admin table's `String(contactNo || "")`
+ * treats as the empty string. Every other searchable field is digit-free and
+ * avoids the tokens "0", "false", "nan" and "object", so a match can only come
+ * from `contactNo`.
+ */
+function buildContactFalsyFixtures() {
+  const base = (key, contact) => {
+    const doc = {
+      _id: objectIdFor(600000 + CONTACT_KEY_ORDER.indexOf(key)),
+      name: `Contact Probe ${key}`,
+      email: `contact.probe.${key.toLowerCase()}@example.test`,
+      transactionId: `CPX-${key.toUpperCase()}`,
+      passportNumber: `PX-CP-${key.toUpperCase()}`,
+      status: "active",
+      isDeleted: false,
+      createdAt: new Date(BASE_MS),
+      role: "user",
+    };
+    if (contact !== OMIT) doc.contactNo = contact;
+    return doc;
+  };
+
+  const falsy = [
+    base("Alpha", 0),
+    base("Bravo", -0),
+    base("Charlie", false),
+    base("Delta", NaN),
+    base("Echo", ""),
+    base("Foxtrot", null),
+    base("Golf", OMIT),
+    base("Hotel", Long.fromNumber(0)),
+  ];
+
+  // Controls: non-falsy representations that MUST stay searchable.
+  const controls = [
+    base("India", 1700000001),
+    base("Juliett", "01700-000002"),
+    base("Kilo", "0012345"),
+  ];
+
+  // Documented divergence: Decimal128 reaches the browser as an object, so the
+  // dashboard searches "[object Object]"; MongoDB renders it as "0".
+  const divergences = [base("Lima", Decimal128.fromString("0"))];
+
+  return { falsy, controls, divergences };
+}
+
+const CONTACT_KEY_ORDER = [
+  "Alpha",
+  "Bravo",
+  "Charlie",
+  "Delta",
+  "Echo",
+  "Foxtrot",
+  "Golf",
+  "Hotel",
+  "India",
+  "Juliett",
+  "Kilo",
+  "Lima",
+];
+
+/**
+ * Registration-date representations for the statistics suite.
+ *
+ * `expectInstant` is the absolute instant the Admin dashboard's `getCreatedDate`
+ * would produce for that record, stated literally. The test converts it to a
+ * Dhaka day/month with its own arithmetic and groups the fixtures, so the
+ * expected counts never come from the production code path. `null` means "no
+ * usable registration date": the record must still count towards totalStudents.
+ *
+ * `idIso` is the identifier's embedded timestamp. It is deliberately outside
+ * the fixture month unless the fixture is testing the identifier fallback.
+ */
+function buildRegistrationDateFixtures() {
+  const specs = [
+    {
+      key: "bson-date-in-selected-day",
+      createdAt: new Date("2026-03-15T06:00:00.000Z"),
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-15T06:00:00.000Z",
+    },
+    {
+      key: "bson-date-just-before-dhaka-midnight",
+      createdAt: new Date("2026-03-14T17:59:59.999Z"),
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-14T17:59:59.999Z",
+    },
+    {
+      key: "bson-date-exactly-dhaka-midnight",
+      createdAt: new Date("2026-03-14T18:00:00.000Z"),
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-14T18:00:00.000Z",
+    },
+    {
+      key: "bson-date-just-after-dhaka-midnight",
+      createdAt: new Date("2026-03-14T18:00:00.001Z"),
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-14T18:00:00.001Z",
+    },
+    {
+      key: "iso-string-with-z",
+      createdAt: "2026-03-15T09:00:00.000Z",
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-15T09:00:00.000Z",
+    },
+    {
+      key: "iso-string-with-offset",
+      createdAt: "2026-03-15T09:00:00+06:00",
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-15T03:00:00.000Z",
+    },
+    {
+      key: "date-only-string",
+      createdAt: "2026-03-15",
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-15T00:00:00.000Z",
+    },
+    {
+      key: "naive-datetime-string",
+      createdAt: "2026-03-15T10:00:00",
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-15T04:00:00.000Z",
+    },
+    {
+      key: "naive-datetime-with-space",
+      createdAt: "2026-03-15 10:00:00",
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-15T04:00:00.000Z",
+    },
+    {
+      key: "naive-datetime-with-millis",
+      createdAt: "2026-03-15T23:30:00.250",
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-15T17:30:00.250Z",
+    },
+    {
+      key: "epoch-milliseconds",
+      createdAt: Date.parse("2026-03-15T06:00:00.000Z"),
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-15T06:00:00.000Z",
+    },
+    {
+      key: "numeric-zero-falls-back",
+      createdAt: 0,
+      idIso: "2026-03-15T00:00:00.000Z",
+      expectInstant: "2026-03-15T00:00:00.000Z",
+    },
+    {
+      key: "boolean-false-falls-back",
+      createdAt: false,
+      idIso: "2026-03-10T00:00:00.000Z",
+      expectInstant: "2026-03-10T00:00:00.000Z",
+    },
+    {
+      key: "empty-string-falls-back",
+      createdAt: "",
+      idIso: "2026-02-20T00:00:00.000Z",
+      expectInstant: "2026-02-20T00:00:00.000Z",
+    },
+    {
+      key: "missing-created-at-falls-back",
+      createdAt: OMIT,
+      idIso: "2026-03-31T18:30:00.000Z",
+      expectInstant: "2026-03-31T18:30:00.000Z",
+    },
+    {
+      key: "null-created-at-falls-back",
+      createdAt: null,
+      idIso: "2026-01-01T00:00:00.000Z",
+      expectInstant: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      key: "invalid-string-falls-back",
+      createdAt: "not a date",
+      idIso: "2026-03-15T12:00:00.000Z",
+      expectInstant: "2026-03-15T12:00:00.000Z",
+    },
+    {
+      key: "out-of-range-date-only-rolls-over",
+      createdAt: "2026-02-30",
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-02T00:00:00.000Z",
+    },
+    {
+      key: "created-at-wins-over-identifier",
+      createdAt: new Date("2026-03-15T06:00:00.000Z"),
+      idIso: "2026-03-20T00:00:00.000Z",
+      expectInstant: "2026-03-15T06:00:00.000Z",
+    },
+    {
+      key: "month-end-last-instant",
+      createdAt: new Date("2026-03-31T17:59:59.999Z"),
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-31T17:59:59.999Z",
+    },
+    {
+      key: "first-instant-of-next-month",
+      createdAt: new Date("2026-03-31T18:00:00.000Z"),
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-03-31T18:00:00.000Z",
+    },
+    {
+      key: "december-to-january",
+      createdAt: new Date("2026-12-31T20:00:00.000Z"),
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2026-12-31T20:00:00.000Z",
+    },
+    {
+      key: "leap-day-2028",
+      createdAt: new Date("2028-02-29T06:00:00.000Z"),
+      idIso: "2026-12-01T00:00:00.000Z",
+      expectInstant: "2028-02-29T06:00:00.000Z",
+    },
+    {
+      key: "string-identifier-fallback",
+      createdAt: OMIT,
+      idString: objectIdHexAt("2026-03-15T00:00:00.000Z", 7),
+      expectInstant: "2026-03-15T00:00:00.000Z",
+    },
+    {
+      key: "unusable-identifier",
+      createdAt: OMIT,
+      idString: "abc",
+      expectInstant: null,
+    },
+    {
+      key: "invalid-identifier-hex",
+      createdAt: OMIT,
+      idString: "zzzzzzzz",
+      expectInstant: null,
+    },
+  ];
+
+  return specs.map((spec, index) => {
+    const id =
+      spec.idString !== undefined
+        ? spec.idString
+        : objectIdAt(spec.idIso, 1 + index);
+    const doc = {
+      _id: id,
+      name: `Registration Probe ${String(index).padStart(2, "0")}`,
+      email: `registration.probe.${index}@example.test`,
+      transactionId: `RPX-${String(index).padStart(2, "0")}`,
+      status: "active",
+      isDeleted: false,
+      role: "user",
+    };
+    if (spec.createdAt !== OMIT) doc.createdAt = spec.createdAt;
+    return { key: spec.key, doc, expectInstant: spec.expectInstant };
+  });
+}
+
+/**
+ * A lightweight population for scalability checks. Only the fields the
+ * statistics and list endpoints read are populated, so 50 000 records stay
+ * cheap to insert. `perDay` records share one UTC day, which makes the expected
+ * daily count a plain arithmetic fact.
+ */
+function buildScalabilityPopulation(size, { startIso, perDay = 100, sentinelIndexes = [] } = {}) {
+  const startMs = Date.parse(startIso || "2026-01-01T00:00:00.000Z");
+  const sentinels = new Set(sentinelIndexes);
+  const docs = [];
+  for (let i = 0; i < size; i += 1) {
+    const dayOffset = Math.floor(i / perDay);
+    const doc = {
+      _id: objectIdFor(2000000 + i),
+      role: "user",
+      createdAt: new Date(startMs + dayOffset * 86400000 + (i % perDay) * 1000),
+    };
+    if (sentinels.has(i)) {
+      doc.name = `Scalability Sentinel ${i}`;
+      doc.transactionId = `SCALE-SENTINEL-${i}`;
+    }
+    docs.push(doc);
+  }
+  return docs;
+}
+
 module.exports = {
   BASE_MS,
   STATUSES,
+  OMIT,
   objectIdFor,
+  objectIdAt,
+  objectIdHexAt,
   sentinelIndexFor,
   buildStudent,
   buildPopulation,
   buildStaff,
   buildSearchStaff,
   buildSearchFixtures,
+  buildContactFalsyFixtures,
+  buildRegistrationDateFixtures,
+  buildScalabilityPopulation,
   insertInBatches,
 };

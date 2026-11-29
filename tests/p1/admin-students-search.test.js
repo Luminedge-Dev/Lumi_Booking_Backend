@@ -32,6 +32,7 @@ const {
   buildStaff,
   buildSearchFixtures,
   buildSearchStaff,
+  buildContactFalsyFixtures,
   insertInBatches,
   objectIdFor,
 } = require("./fixtures/students");
@@ -380,6 +381,70 @@ test("P1-C: search matches name, email, transaction id and contact number substr
   assert.equal(echoed.body.filters.search, "Alpha");
   assert.equal(echoed.body.filters.status, null);
   assert.equal(echoed.body.filters.accountState, "all");
+});
+
+test("P1-C: contact-number search matches the Admin table's String(v || \"\") coercion", async () => {
+  await usersCollection.deleteMany({});
+  const { falsy, controls, divergences } = buildContactFalsyFixtures();
+  await usersCollection.insertMany([...falsy, ...controls, ...divergences], { ordered: false });
+  await usersCollection.insertMany([AUTH.admin, ...buildStaff()], { ordered: false });
+
+  // The wire form is what the Admin table actually coerces, so the reference is
+  // computed from read-back documents, not from the inserted objects.
+  const wire = (await usersCollection.find({ role: "user" }).toArray()).map(toWire);
+  const supportedIds = new Set([...falsy, ...controls].map((d) => String(d._id)));
+
+  // Every term, including the three that the pre-fix `$convert` rendered
+  // ("0", "false", "NaN"), must agree row-for-row with the table's own
+  // predicate. Divergence records are excluded and asserted separately.
+  for (const term of ["0", "false", "nan", "1700", "01700", "0012345"]) {
+    const res = await totalFor({ search: term });
+    assert.equal(res.status, 200, term);
+
+    const actual = sortedIds(res.body.users).filter((id) => supportedIds.has(id));
+    const expected = wire
+      .filter((d) => supportedIds.has(String(d._id)) && uiMatches(d, { search: term }))
+      .map((d) => String(d._id))
+      .sort();
+
+    assert.deepEqual(actual, expected, `search "${term}" must match the Admin table`);
+  }
+
+  // Falsy values must never be reachable through their stringified form.
+  for (const term of ["0", "false", "nan"]) {
+    const res = await totalFor({ search: term });
+    const ids = res.body.users.map((u) => String(u._id));
+    for (const doc of falsy) {
+      assert.equal(
+        ids.includes(String(doc._id)),
+        false,
+        `${doc.name} (contactNo ${String(doc.contactNo)}) must not match "${term}"`
+      );
+    }
+  }
+
+  // Non-falsy representations stay searchable, including leading zeros.
+  for (const [term, expectedName] of [
+    ["1700000001", "Contact Probe India"],
+    ["01700-000002", "Contact Probe Juliett"],
+    ["12345", "Contact Probe Kilo"],
+  ]) {
+    const res = await totalFor({ search: term });
+    assert.equal(res.status, 200, term);
+    assert.ok(
+      res.body.users.some((u) => u.name === expectedName),
+      `${expectedName} must stay searchable through "${term}"`
+    );
+  }
+
+  // Documented divergence (unsupported representation): MongoDB renders
+  // Decimal128("0") as "0", while the browser receives an object and would
+  // search "[object Object]". Pinned so a future change cannot move it silently.
+  const decimal = await totalFor({ search: "0" });
+  assert.ok(
+    decimal.body.users.some((u) => String(u._id) === String(divergences[0]._id)),
+    "Decimal128 contactNo is indexed as its numeric text (documented divergence)"
+  );
 });
 
 test("P1-C: regular-expression metacharacters are matched literally", async () => {
@@ -994,18 +1059,20 @@ test("P1-C: every route factory call gets an isolated Router and collection", as
     await collectionB.insertMany([...buildPopulation(7).students, AUTH.admin]);
 
     // 1. Distinct Router instances, one handler each.
+    //    P1-D adds the statistics handler, so each Router now carries the list
+    //    route and the statistics route: two layers, still per factory call.
     const first = adminStudentsRoutes({ usersCollection: collectionA });
     const second = adminStudentsRoutes({ usersCollection: collectionB });
     assert.notEqual(first, second, "factory must return a new Router per call");
-    assert.equal(first.stack.length, 1);
-    assert.equal(second.stack.length, 1);
+    assert.equal(first.stack.length, 2, "list + statistics handlers");
+    assert.equal(second.stack.length, 2);
 
     // 2. Repeated invocation must not accumulate handlers on earlier Routers.
     for (let i = 0; i < 3; i += 1) {
       adminStudentsRoutes({ usersCollection: collectionA });
     }
-    assert.equal(first.stack.length, 1, "later mounts added a handler to the first Router");
-    assert.equal(second.stack.length, 1, "later mounts added a handler to the second Router");
+    assert.equal(first.stack.length, 2, "later mounts added a handler to the first Router");
+    assert.equal(second.stack.length, 2, "later mounts added a handler to the second Router");
 
     // 3. Behavioural proof: each mounted app answers from its own collection.
     const appA = createApp({ ...collections, usersCollection: collectionA });
