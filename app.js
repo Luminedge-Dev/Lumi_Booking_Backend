@@ -10,6 +10,7 @@ const { bookingFreezeInterceptor } = require("./middleware/frozen");
 
 const authRoutes = require("./routes/auth.routes");
 const userRoutes = require("./routes/user.routes");
+const adminStudentsRoutes = require("./routes/adminStudents.routes");
 const bookingRoutes = require("./routes/booking.routes");
 const feedbackRoutes = require("./routes/feedback.routes");
 const statsRoutes = require("./routes/stats.routes");
@@ -114,6 +115,10 @@ module.exports = function createApp(collections) {
   app.use("/api/v1", bookingRoutes({ usersCollection, schedulesCollection, bookingMockCollection, coursesCollection, reminderDeliveriesCollection, client }));
   app.use("/api/v1", authRoutes({ usersCollection }));
   app.use("/api/v1", userRoutes({ usersCollection }));
+  // P1-B: additive, Admin-only bounded student list. Mounted before the
+  // unmatched-route handler and after the legacy routes; it has no path
+  // overlap with them. `/admin/users` is untouched.
+  app.use("/api/v1", adminStudentsRoutes({ usersCollection }));
   app.use("/api/v1", feedbackRoutes({ usersCollection, bookingMockCollection, client }));
   app.use("/api/v1", statsRoutes({ usersCollection, bookingMockCollection }));
   app.use("/api/v1", scheduleRoutes({ schedulesCollection, coursesCollection }));
