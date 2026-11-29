@@ -10,9 +10,11 @@
  * replica set on a non-27017 port, supplied through HOTFIX_TEST_MONGODB_URI.
  * The suite drops only the disposable database it created.
  *
- * Scope note: this slice does not implement search, status filtering,
- * account-state filtering or statistics. The tests assert those parameters are
- * rejected, not implemented.
+ * Scope note: this file covers the P1-B bounded-pagination contract. P1-C adds
+ * search, status and accountState to the same endpoint; those behaviours (and
+ * their invalid-value handling) are covered by
+ * `tests/p1/admin-students-search.test.js`. The only P1-B expectation that P1-C
+ * intentionally superseded was "search/status/accountState are unsupported".
  */
 
 const { test, before, after } = require("node:test");
@@ -444,9 +446,6 @@ test("P1-B: unsupported and future parameters are rejected, not ignored", async 
     ["?limit=1000", "UNSUPPORTED_QUERY_PARAMETER"],
     ["?mode=bulk", "UNSUPPORTED_QUERY_PARAMETER"],
     ["?bulk=1", "UNSUPPORTED_QUERY_PARAMETER"],
-    ["?search=student", "UNSUPPORTED_QUERY_PARAMETER"],
-    ["?status=active", "UNSUPPORTED_QUERY_PARAMETER"],
-    ["?accountState=blocked", "UNSUPPORTED_QUERY_PARAMETER"],
     ["?unknown=1", "UNSUPPORTED_QUERY_PARAMETER"],
   ];
 

@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * P1-B - bounded Admin student retrieval.
+ * Phase 1 - bounded Admin student retrieval with literal search and filters.
  *
  * GET /api/v1/admin/students
  *
@@ -10,7 +10,7 @@
  * response assumptions (context/issue-register.md section 5a), and changing it
  * is how the original truncation bug became invisible.
  *
- * Contract (P1-B scope only):
+ * Contract:
  *   - Admin-only. `verifyAdmin` already performs `verifyToken` and
  *     `requireVerifiedIdentity`, so it is used directly and the live account
  *     read happens exactly once.
@@ -18,8 +18,18 @@
  *     cannot widen it with `role`.
  *   - Bounded pagination: page >= 1, pageSize in ALLOWED_PAGE_SIZES (max 100).
  *     Nothing is silently clamped; bad input is a 400.
- *   - No search, status or accountState yet (P1-C). Those parameters are
- *     rejected explicitly rather than accepted and ignored.
+ *   - `search` is a literal, case-insensitive substring over name, email,
+ *     transactionId and contactNo. Passport number is NOT searchable (DEC-021)
+ *     even though it stays in the response for the details modal.
+ *   - `status` is one of active | checked | completed (or all / omitted).
+ *   - `accountState` is all | blocked | unblocked and reproduces the Admin
+ *     table's JavaScript truthiness of `isDeleted`, not MongoDB `$toBool`.
+ *   - ONE effective filter object is shared by the filtered count and the page
+ *     query, so the two can never disagree.
+ *   - The Router is created INSIDE the factory (P1-C correction): every mount
+ *     gets its own handlers, so two applications in one process can neither
+ *     accumulate duplicate routes nor answer through another app's injected
+ *     collection.
  *   - Exact count, explicit inclusion projection, deterministic `_id: -1`
  *     order, server-side timeouts.
  *
@@ -28,8 +38,6 @@
 
 const { Router } = require("express");
 const { verifyAdmin } = require("../middleware/auth");
-
-const router = Router();
 
 // The only page sizes the Admin UI can select (tableAdmin.tsx:636-640) plus
 // two larger bounded steps for future UI work. Never a fixed single size.
@@ -63,10 +71,27 @@ const STUDENT_PROJECTION = Object.freeze({
 const COUNT_TIMEOUT_MS = 3000;
 const LIST_TIMEOUT_MS = 4000;
 
+// Search over student personal data. Long inputs are rejected, not truncated:
+// silently shortening a search would return a different result set than the
+// caller asked for.
+const MAX_SEARCH_LENGTH = 100;
+
 // Query parameters this slice understands. Everything else is rejected by
-// name, so a future parameter (search/status/accountState) cannot be sent
-// early and silently ignored.
-const SUPPORTED_PARAMS = new Set(["page", "pageSize"]);
+// name, so a future parameter cannot be sent early and silently ignored.
+const SUPPORTED_PARAMS = new Set(["page", "pageSize", "search", "status", "accountState"]);
+
+// Status values the Admin table can select (tableAdmin.tsx:514-516). "blocked"
+// is NOT a status selection: blocked/unblocked is the accountState filter.
+const STATUS_FILTERS = Object.freeze(["active", "checked", "completed"]);
+
+const ACCOUNT_STATES = Object.freeze(["all", "blocked", "unblocked"]);
+
+// C0 controls, DEL and C1 controls. Rejected rather than stripped, so the
+// caller learns the input was not accepted instead of silently searching for
+// something else.
+const CONTROL_CHARACTERS = /[\u0000-\u001F\u007F-\u009F]/;
+
+const REGEX_METACHARACTERS = /[.*+?^${}()|[\]\\]/g;
 
 class QueryValidationError extends Error {
   constructor(code, message) {
@@ -117,6 +142,55 @@ function parsePageSize(raw) {
   return value;
 }
 
+/**
+ * Literal search term. Empty or whitespace-only input means "no predicate";
+ * the trimmed value is what both the query and the response metadata use.
+ * Outer whitespace is trimmed first because that is the documented contract;
+ * control characters that survive trimming (i.e. were not mere padding) are
+ * rejected rather than stripped.
+ */
+function parseSearch(raw) {
+  if (raw === undefined) return "";
+  rejectDuplicatesAndComplexValues(raw, "search");
+  const value = raw.trim();
+  if (CONTROL_CHARACTERS.test(value)) {
+    throw new QueryValidationError("INVALID_SEARCH", "search must not contain control characters.");
+  }
+  if (value.length > MAX_SEARCH_LENGTH) {
+    throw new QueryValidationError(
+      "INVALID_SEARCH",
+      `search must be at most ${MAX_SEARCH_LENGTH} characters.`
+    );
+  }
+  return value;
+}
+
+/** Exact status match; "all" normalises to "no status predicate" (null). */
+function parseStatus(raw) {
+  if (raw === undefined) return null;
+  rejectDuplicatesAndComplexValues(raw, "status");
+  if (raw === "all") return null;
+  if (!STATUS_FILTERS.includes(raw)) {
+    throw new QueryValidationError(
+      "INVALID_STATUS",
+      `status must be one of: all, ${STATUS_FILTERS.join(", ")}.`
+    );
+  }
+  return raw;
+}
+
+function parseAccountState(raw) {
+  if (raw === undefined) return "all";
+  rejectDuplicatesAndComplexValues(raw, "accountState");
+  if (!ACCOUNT_STATES.includes(raw)) {
+    throw new QueryValidationError(
+      "INVALID_ACCOUNT_STATE",
+      `accountState must be one of: ${ACCOUNT_STATES.join(", ")}.`
+    );
+  }
+  return raw;
+}
+
 function validateQueryKeys(query) {
   for (const key of Object.keys(query)) {
     if (key === "role") {
@@ -136,12 +210,113 @@ function validateQueryKeys(query) {
   }
 }
 
+/** Escape every PCRE metacharacter so user input is matched literally. */
+function escapeRegex(value) {
+  return value.replace(REGEX_METACHARACTERS, "\\$&");
+}
+
+/**
+ * Literal substring search across the four fields the Admin table searches
+ * client-side (tableAdmin.tsx:209-222). Passport number is not included.
+ *
+ * `contactNo` is stored as either a number or a string depending on how it was
+ * captured, so it is stringified in the database with explicit onError/onNull
+ * handling. `$toString` is deliberately not used: it aborts the whole query on
+ * an array or object, and historical records are not type-constrained.
+ */
+function buildSearchClause(search) {
+  const pattern = escapeRegex(search);
+  return {
+    $or: [
+      { name: { $regex: pattern, $options: "i" } },
+      { email: { $regex: pattern, $options: "i" } },
+      { transactionId: { $regex: pattern, $options: "i" } },
+      {
+        $expr: {
+          $regexMatch: {
+            input: {
+              $convert: {
+                input: "$contactNo",
+                to: "string",
+                onError: "",
+                onNull: "",
+              },
+            },
+            regex: pattern,
+            options: "i",
+          },
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * The Admin table decides "Blocked" with `Boolean(user.isDeleted)` on the JSON
+ * it received (tableAdmin.tsx:203-207). This expression reproduces that for
+ * every BSON representation, verified empirically on MongoDB 8.0.32:
+ *
+ *   not blocked : false, null, missing, 0 / -0, "", NaN
+ *   blocked     : true, non-zero numbers, non-empty strings, arrays, objects,
+ *                 dates, ObjectIds, binary
+ *
+ * Decimal128 is the one exception: it reaches the browser as
+ * `{ "$numberDecimal": "0" }`, which is an object, so the UI treats even
+ * decimal zero as blocked. Decimal is therefore excluded from the numeric-zero
+ * test. `$toBool` is deliberately not used - it treats "" as true, which would
+ * invert the Admin table's behaviour for an empty-string value.
+ */
+function accountStateExpression(accountState) {
+  const value = { $ifNull: ["$isDeleted", false] };
+  const isDecimal = { $eq: [{ $type: value }, "decimal"] };
+  const numericZeroOrNaN = {
+    $and: [
+      { $not: [isDecimal] },
+      { $or: [{ $eq: [value, 0] }, { $eq: [value, NaN] }] },
+    ],
+  };
+  const isFalsy = {
+    $or: [
+      { $eq: [value, false] },
+      { $eq: [value, ""] },
+      numericZeroOrNaN,
+    ],
+  };
+
+  return accountState === "blocked" ? { $not: [isFalsy] } : isFalsy;
+}
+
+/**
+ * Build ONE effective filter. Independent categories are ANDed; the four
+ * searchable fields are ORed. The same object is used for the filtered count
+ * and the page query.
+ */
+function buildFilter({ search, status, accountState }) {
+  const clauses = [STUDENT_POPULATION];
+
+  if (status !== null) clauses.push({ status });
+  if (accountState !== "all") clauses.push({ $expr: accountStateExpression(accountState) });
+  if (search) clauses.push(buildSearchClause(search));
+
+  if (clauses.length === 1) return { filter: STUDENT_POPULATION, filtered: false };
+  return { filter: { $and: clauses }, filtered: true };
+}
+
 module.exports = ({ usersCollection }) => {
+  // P1-C correction: the Router belongs to THIS factory call. A module-level
+  // Router accumulated a handler every time the app was built in the same
+  // process, and the first registration silently answered for every later app.
+  const router = Router();
+
   router.get("/admin/students", verifyAdmin, async (req, res) => {
     try {
       validateQueryKeys(req.query);
       const page = parsePage(req.query.page);
       const pageSize = parsePageSize(req.query.pageSize);
+      const search = parseSearch(req.query.search);
+      const status = parseStatus(req.query.status);
+      const accountState = parseAccountState(req.query.accountState);
+
       const offset = (page - 1) * pageSize;
 
       // Validate offset arithmetic BEFORE handing it to the driver. A page
@@ -151,21 +326,29 @@ module.exports = ({ usersCollection }) => {
         throw new QueryValidationError("INVALID_QUERY", "page is too large.");
       }
 
-      // One exact count serves both totals in P1-B because there are no
-      // optional filters yet. P1-C adds a filtered count that reuses the list
-      // predicate exactly.
-      const total = await usersCollection.countDocuments(STUDENT_POPULATION, {
+      const { filter, filtered } = buildFilter({ search, status, accountState });
+
+      // The population count is independent of search and filters: it is what
+      // the card reports, so it is always exact and always the same number.
+      const totalPopulation = await usersCollection.countDocuments(STUDENT_POPULATION, {
         maxTimeMS: COUNT_TIMEOUT_MS,
       });
 
+      // With no active filter the two counts are identical by definition, so
+      // the single population count serves both. With a filter, the exact
+      // matching count comes from the SAME predicate the page query uses.
+      const total = filtered
+        ? await usersCollection.countDocuments(filter, { maxTimeMS: COUNT_TIMEOUT_MS })
+        : totalPopulation;
+
       const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
-      // Out-of-range pages are answered from the count: no large-offset find
-      // is issued just to discover there is nothing there.
+      // Out-of-range pages are answered from the filtered count: no
+      // large-offset find is issued just to discover there is nothing there.
       let users = [];
       if (offset < total) {
         users = await usersCollection
-          .find(STUDENT_POPULATION, { projection: STUDENT_PROJECTION })
+          .find(filter, { projection: STUDENT_PROJECTION })
           .sort({ _id: -1 })
           .skip(offset)
           .limit(pageSize)
@@ -186,22 +369,25 @@ module.exports = ({ usersCollection }) => {
         total,
         totalPages,
         hasMore: page < totalPages,
-        totalPopulation: total,
-        filters: { search: "", status: null, accountState: "all" },
+        totalPopulation,
+        filters: { search, status, accountState },
         generatedAt: new Date().toISOString(),
       });
     } catch (err) {
       if (err instanceof QueryValidationError) {
+        // The message never contains the supplied value, so a rejected search
+        // term cannot leak into a log or an error page.
         return res.status(400).json({ message: err.message, code: err.code });
       }
 
       // Mongo execution timeout (code 50). Deliberately does not advise a
-      // "smaller page": the cost is the population count, not the row count.
+      // "smaller page": the cost is the count, not the row count.
       if (err?.code === 50) {
         return res.status(504).json({ message: "Query timed out.", code: "QUERY_TIMEOUT" });
       }
 
-      // Safe diagnostic only: never log queries, tokens or student data.
+      // Safe diagnostic only: never log queries, tokens, search terms or
+      // student data.
       console.error("Admin students list failed:", err?.name || "Error", err?.code ?? "");
       return res.status(500).json({ message: "Internal server error", code: "INTERNAL_ERROR" });
     }
